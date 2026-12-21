@@ -2,7 +2,7 @@ import {
   Home, Users2, FileText, ClipboardList, PackageCheck, ShoppingCart, Boxes, Store,
   FileCheck2, Truck, ScrollText, PenTool, RotateCcw, Building2, BadgeCheck,
   Users, Wallet, ShieldCheck, CalendarCheck, FolderLock, IdCard, BarChart3, Stamp, Banknote,
-  Target,
+  Target, UserCog,
 } from 'lucide-react';
 import { THEME } from '../lib/theme';
 
@@ -37,6 +37,9 @@ export const MODULES = [
   { key: 'sites',               label: 'Sites',               short: 'Sites',      icon: Building2,     accent: THEME.blue,   group: 'Setup' },
   { key: 'team',                label: 'Team',                short: 'Team',       icon: Users,         accent: THEME.blue,   group: 'Setup' },
   { key: 'documents',           label: 'Documents',           short: 'Docs',       icon: FolderLock,    accent: THEME.amber,  group: 'Setup' },
+  // Who may create logins, reset passwords and disable people. Admin always
+  // can; give it to anyone else in Role permissions. Never covers Admin logins.
+  { key: 'people',              label: 'People & Logins',     short: 'People',     icon: UserCog,       accent: THEME.red,    group: 'Setup' },
   { key: 'hr_documents',        label: 'Worker ID & Aadhaar', short: 'Worker IDs', icon: IdCard,        accent: THEME.red,    group: 'Setup', permissionOnly: true },
 
   { key: 'payroll',             label: 'Payroll',             short: 'Payroll',    icon: Banknote,      accent: THEME.green,  group: 'Money' },

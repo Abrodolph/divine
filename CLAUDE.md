@@ -147,8 +147,11 @@ Supabase project). Check them before large changes.
 - `src/context/AppDataContext.jsx` — sites, employees, `siteSettings(siteId)`
   (attendance rules with defaults), `company` (org_settings over
   `config/company.js` fallback), payroll `rules`, and the global site filter.
-- `src/context/AuthContext.jsx` — session, profile, roles, `module_locks`,
-  `canView/canEdit`, live via Realtime; sets the upload org prefix.
+- `src/context/AuthContext.jsx` — session, profile, `org` (name, code,
+  active), roles, `module_locks`, `canView/canEdit`, `signIn({code,
+  identifier, password})`, `signUp`, `createOrg`, live via Realtime; sets the
+  upload org prefix. `config/company.js` is a deliberately generic letterhead
+  fallback — it must never name a company.
 - `src/lib/upload.js` — all files. Public bucket `uploads` (progress/material
   photos, stored as URL) vs private bucket `private` (muster/punch photos,
   worker photos, documents, stored as `sb://private/{org}/{folder}/file`,
@@ -233,10 +236,15 @@ wins, and every new rule needs a test in `supabase/tests/schema.test.js`.
 >   or rows the change touches, whether the old app keeps working after it's
 >   applied, and that they should take a `pg_dump` backup (README → Backups)
 >   before pasting it. Ideally they try it on a restored copy first.
-> - Know which schema is live before planning: the last committed
->   `schema.sql` (`attendance`, `requirements`, `material_received`,
->   `salary_payments`) or v1 (`attendance_entries`, `purchase_requests`,
->   `goods_receipts`, `payroll_payments`). If unsure, ask the user.
+> - Know which schema is live before planning. Check it rather than guess:
+>   `npx supabase db query --remote --read-only "select key from
+>   public.schema_migrations"` and compare with the keys in this file.
+>   Upgrade tests cover both older live shapes: pre-v1
+>   (`fixtures/schema.before-v1.sql`) and single-company v1
+>   (`fixtures/schema.v1-single-company.sql`, before per-company roles).
+> - Back up first: `node scripts/backup-json.mjs backups/<date>-json` dumps every
+>   table to JSON through the CLI (read-only). `backups/` is gitignored — it
+>   holds Aadhaar numbers, wages and password hashes.
 
 One file, pasted whole into the Supabase SQL editor; **must stay safe to re-run
 on a live project** (the tests apply it twice and on top of the old schema).
@@ -259,10 +267,28 @@ Rules for editing it:
 
 Key pieces:
 
-- **Tenancy**: `orgs` (one fixed default org id), `profiles.org_id`,
-  `current_org()`. Every policy checks `org_id = current_org()`. `roles` and
-  `module_locks` are still global (per-org roles need a PK change — SaaS time).
-  `next_doc_no(prefix)` counters are per org.
+- **Tenancy (multi-company)**: many companies share the database. `orgs`
+  (`code` = the login code staff type, immutable because it is inside their
+  logins; `active` = platform kill-switch for a trial company, flipped in the
+  Table Editor), `profiles.org_id`, `current_org()` — null for a disabled
+  login, a suspended org, or a login with no company, so every policy fails
+  closed. `my_org()` ignores active (only so the app can say "suspended").
+  Every policy checks `org_id = current_org()`. The original company keeps
+  `default_org()` (code `divine`) and owns the `*_legacy` tables. `roles` and
+  `module_locks` are per org — primary keys `(org_id, id)` / `(org_id,
+  module)`, profiles reference `(org_id, role_id)`. Shipped roles and their
+  permissions live in `role_defaults()`; `seed_org_roles(org)` gives an org
+  any it lacks. `next_doc_no(prefix)` counters are per org. Never default a
+  new row to `default_org()` — use `current_org()`.
+- **Signup**: a self-signup (Supabase `signUp`) gets **no profile** —
+  `handle_new_user()` only creates one when the service-only
+  `raw_app_meta_data` carries `org_id` (the Edge Function sets it), or for the
+  very first login on a fresh project. The app then shows
+  `pages/Onboarding.jsx` → `create_org(name, code, owner_name)` (security
+  definer): org + roles + `org_settings` + `payroll_rules` + item categories +
+  `items_catalogue()`, caller becomes Admin. `profiles_guard` stops anyone
+  signed in (Admin included) from changing a profile's `org_id` or
+  `username`.
 - **Helpers**: `is_admin()`, `can_view(key)`, `can_edit(key)` (respects
   freeze), `site_in_scope(site_id)` (a profile with `profile_sites` rows sees
   only those sites; none = all), `period_is_locked(site, date)`,
@@ -369,17 +395,30 @@ Key pieces:
   read/write within `{org_id}/`, `hr/` folder needs `hr_documents`.
 
 **Edge Function** `supabase/functions/admin-users` (Deno): create / disable /
-enable / reset_password, callable only by an active Admin, scoped to their org,
-using the service key server-side. Admin Control calls it via
-`supabase.functions.invoke`; if it isn't deployed the UI says so and falls back
-to the dashboard link. Deploy with `supabase functions deploy admin-users`.
+enable / reset_password, callable only by an Admin of an active org **or a
+login whose role has `people` edit** (checked with the caller's own
+`is_admin()` / `can_edit('people')` / `current_org()`), scoped to their org,
+using the service key server-side. Only an Admin may create, reset or
+disable an Admin login. `create` makes **username logins only** — auth email
+`username@<org code>.gridwatch.local`, never mailed; `LOGIN_DOMAIN` is
+duplicated in `src/lib/login.js`, keep them equal. Email logins exist only
+for company owners (they register themselves) and the pre-username logins.
+Staff sign in with company code + username (`AuthContext.signIn`); anything
+containing `@` is used as an email. The People list is `PeoplePanel` in
+`src/modules/People.jsx`: Admin Control's first tab, and the `/people` screen
+for delegated managers (who can't change roles, names or site access —
+those stay Admin-only in RLS). Deploy with
+`npx supabase functions deploy admin-users` (the Supabase CLI is a
+devDependency and the repo is linked to the live project; there is no
+Docker, so use `db query --remote` rather than `db dump`).
 
 ## Adding a new module
 
 1. Table in `supabase/schema.sql` (org_id, RLS block, Realtime, audit if
    needed) + a test in `supabase/tests/schema.test.js`.
 2. Entry in `MODULES` (`src/config/modules.js`) and default permissions for
-   each shipped role in the roles section of the schema.
+   each shipped role in `role_defaults()` in the schema (the defaults merge
+   fills the new key into every company's existing roles).
 3. Plain log: field/column defs in `fields.js` + a `<Route>` with
    `RecordManager`. Workflow: a component in `src/modules/` (lazy import in
    `App.jsx`) and add it to `src/modules/screens.smoke.test.jsx`.
@@ -390,7 +429,8 @@ to the dashboard link. Deploy with `supabase functions deploy admin-users`.
 - No offline mode — a site with no signal can't submit; the form stays on
   screen for retry.
 - Face recognition, QR cards, WhatsApp notifications, vendor quote links,
-  stock/assets, client billing, Hindi UI and SaaS signup are out of scope for
-  v1 (see `docs/checklist.md`).
+  stock/assets, client billing and Hindi UI are out of scope for v1 (see
+  `docs/checklist.md`). Self-serve company signup exists, but billing/plans,
+  a super-admin screen and phone-OTP login don't (OTP needs an SMS provider).
 - Piece-rate/contractor pay and PF/ESI deductions aren't modelled yet.
 - Deleting a site deletes its history; "Close" is the right action.

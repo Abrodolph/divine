@@ -7,3 +7,9 @@ dist-playground
 .DS_Store
 *.log
 .vite
+
+# Supabase CLI local state
+supabase/.temp/
+
+# Database backups (contain personal data: Aadhaar, wages, password hashes)
+backups/

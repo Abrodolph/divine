@@ -1,5 +1,7 @@
 import { beforeAll, describe, expect, it } from 'vitest';
-import { as, applySchema, createDb, createUser, one, rows, SCHEMA_BEFORE_V1 } from './db.js';
+import {
+  as, applySchema, createDb, createUser, one, rows, SCHEMA_BEFORE_V1, SCHEMA_V1_SINGLE_COMPANY,
+} from './db.js';
 
 const ORG = '00000000-0000-0000-0000-000000000001';
 const PHOTO = 'sb://private/org/attendance/crew.jpg';
@@ -219,7 +221,7 @@ describe('row level security', () => {
   });
 
   it('lets a payroll-only login log advances', async () => {
-    await db.query(`insert into public.roles (id, name, permissions) values ('accounts', 'Accounts', '{"payroll":"edit"}')`);
+    await db.query(`insert into public.roles (org_id, id, name, permissions) values ($1, 'accounts', 'Accounts', '{"payroll":"edit"}')`, [ORG]);
     const accounts = await createUser(db, { role: 'accounts' });
     const today = (await one(db.query('select public.local_now()::date::text as d'))).d;
     await as(db, accounts, 'insert into public.advances (employee_id, date, amount) values ($1, $2, 1000)', [worker, today]);
@@ -806,5 +808,204 @@ describe('the goals → DPR cycle', () => {
       .rejects.toThrow();
     const seen = await rows(as(db, viewer, 'select id from public.goals'));
     expect(seen.length).toBeGreaterThan(0);
+  });
+});
+
+describe('upgrade from the single-company schema (what is live today)', () => {
+  let db;
+  let owner;
+  let siteUser;
+  let siteA;
+
+  beforeAll(async () => {
+    db = await createDb({ schema: SCHEMA_V1_SINGLE_COMPANY });
+    owner = await createUser(db, { name: 'Owner' });
+    siteUser = await createUser(db, { role: 'site', name: 'Supervisor' });
+    siteA = (await one(db.query("insert into public.sites (name, org_id) values ('Hospital', $1) returning id", [ORG]))).id;
+    // An Admin's customisation and a freeze, both of which must survive.
+    await db.query(`update public.roles set permissions = permissions || '{"payroll":"edit"}' where id = 'site'`);
+    await db.query("insert into public.module_locks (module, locked) values ('mtc', true), ('attendance', false)");
+    await db.query("select public.next_doc_no('PR'), public.next_doc_no('PR')");
+    await applySchema(db);
+  });
+
+  it('gives the original company the login code "divine"', async () => {
+    expect(await one(db.query("select code, active from public.orgs where id = '00000000-0000-0000-0000-000000000001'")))
+      .toEqual({ code: 'divine', active: true });
+  });
+
+  it('keeps every role, with its permissions, under the original company', async () => {
+    const r = await rows(db.query('select org_id, id, permissions ->> \'payroll\' as payroll from public.roles order by id'));
+    expect(r.map((x) => x.id)).toEqual(['admin', 'office', 'regional', 'site', 'viewer']);
+    expect(r.every((x) => x.org_id === ORG)).toBe(true);
+    expect(r.find((x) => x.id === 'site').payroll).toBe('edit');
+  });
+
+  it('keeps every login in its company and role, and still signed in to its data', async () => {
+    const p = await rows(db.query('select id, org_id, role_id from public.profiles order by name'));
+    expect(p).toEqual([
+      { id: owner, org_id: ORG, role_id: 'admin' },
+      { id: siteUser, org_id: ORG, role_id: 'site' },
+    ]);
+    expect((await one(as(db, owner, 'select public.is_admin() as a'))).a).toBe(true);
+    expect(await rows(as(db, siteUser, 'select id from public.sites'))).toEqual([{ id: siteA }]);
+  });
+
+  it('adds the People & Logins permission to every existing role, switched off', async () => {
+    const r = await rows(db.query("select id, permissions ->> 'people' as p from public.roles where not is_admin order by id"));
+    expect(r).toEqual(['office', 'regional', 'site', 'viewer'].map((id) => ({ id, p: 'none' })));
+    expect((await one(as(db, owner, "select public.can_edit('people') as e"))).e).toBe(true);
+    expect((await one(as(db, siteUser, "select public.can_edit('people') as e"))).e).toBe(false);
+  });
+
+  it('keeps freezes and document numbers', async () => {
+    expect(await rows(db.query('select org_id, module, locked from public.module_locks order by module'))).toEqual([
+      { org_id: ORG, module: 'attendance', locked: false },
+      { org_id: ORG, module: 'mtc', locked: true },
+    ]);
+    expect((await one(as(db, siteUser, "select public.can_edit('mtc') as e"))).e).toBe(false);
+    expect((await one(as(db, owner, "select public.next_doc_no('PR') as n"))).n).toMatch(/^PR-0003-/);
+  });
+
+  it('is a no-op when pasted again', async () => {
+    const before = await one(db.query('select (select count(*) from public.roles) r, (select count(*) from public.profiles) p, (select count(*) from public.items) i'));
+    await applySchema(db);
+    expect(await one(db.query('select (select count(*) from public.roles) r, (select count(*) from public.profiles) p, (select count(*) from public.items) i')))
+      .toEqual(before);
+  });
+});
+
+describe('companies sign themselves up', () => {
+  let db;
+  let divineAdmin;
+  let divineSite;
+  let siteA;
+  let owner;
+  let acme;
+
+  beforeAll(async () => {
+    db = await createDb();
+    divineAdmin = await createUser(db, { name: 'Divine owner' });
+    divineSite = await createUser(db, { role: 'site' });
+    siteA = (await one(db.query("insert into public.sites (name, org_id) values ('Divine site', $1) returning id", [ORG]))).id;
+    owner = await createUser(db, { name: 'Asha', selfSignup: true });
+    acme = (await one(as(db, owner, "select public.create_org('Acme Fire Safety', 'acme') as id"))).id;
+  });
+
+  it('gives a self-signup no company until it creates one', async () => {
+    const stranger = await createUser(db, { selfSignup: true });
+    expect(await rows(db.query('select id from public.profiles where id = $1', [stranger]))).toHaveLength(0);
+    expect(await rows(as(db, stranger, 'select id from public.sites'))).toHaveLength(0);
+    expect((await one(as(db, stranger, 'select public.current_org() as o'))).o).toBeNull();
+  });
+
+  it('sets the new company up with its owner as Admin', async () => {
+    expect(await one(db.query('select name, code, active from public.orgs where id = $1', [acme])))
+      .toEqual({ name: 'Acme Fire Safety', code: 'acme', active: true });
+    expect(await one(db.query('select org_id, role_id, name from public.profiles where id = $1', [owner])))
+      .toEqual({ org_id: acme, role_id: 'admin', name: 'Asha' });
+    expect((await one(as(db, owner, 'select public.is_admin() as a'))).a).toBe(true);
+    const roles = await rows(as(db, owner, 'select id from public.roles order by id'));
+    expect(roles.map((r) => r.id)).toEqual(['admin', 'office', 'regional', 'site', 'viewer']);
+    expect((await one(as(db, owner, "select permissions ->> 'attendance' as a from public.roles where id = 'site'"))).a).toBe('edit');
+    expect((await one(as(db, owner, 'select name from public.org_settings'))).name).toBe('Acme Fire Safety');
+    expect(await rows(as(db, owner, 'select org_id from public.payroll_rules'))).toEqual([{ org_id: acme }]);
+    expect((await one(as(db, owner, 'select count(*)::int as n from public.items'))).n).toBeGreaterThan(40);
+    expect((await one(as(db, owner, 'select count(*)::int as n from public.item_categories'))).n).toBe(6);
+  });
+
+  it('keeps each company to its own data, both ways', async () => {
+    expect(await rows(as(db, owner, 'select id from public.sites'))).toHaveLength(0);
+    const acmeSite = (await one(as(db, owner, "insert into public.sites (name) values ('Acme site') returning id, org_id")));
+    expect(acmeSite.org_id).toBe(acme);
+    expect(await rows(as(db, divineSite, 'select id from public.sites'))).toEqual([{ id: siteA }]);
+    expect(await rows(as(db, divineAdmin, 'select name from public.profiles where id = $1', [owner]))).toHaveLength(0);
+    await expect(as(db, owner, "insert into public.sites (name, org_id) values ('Sneaky', $1)", [ORG]))
+      .rejects.toThrow(/row-level security/);
+    const hit = await as(db, owner, "update public.sites set name = 'Hacked' where id = $1", [siteA]);
+    expect(hit.affectedRows).toBe(0);
+  });
+
+  it('gives each company its own roles and freezes', async () => {
+    await as(db, owner, "update public.roles set permissions = permissions || '{\"dpr\":\"none\"}' where id = 'site'");
+    expect((await one(db.query("select permissions ->> 'dpr' as d from public.roles where org_id = $1 and id = 'site'", [ORG]))).d).toBe('edit');
+    await as(db, owner, "insert into public.module_locks (module, locked) values ('dpr', true)");
+    expect((await one(as(db, divineSite, "select public.can_edit('dpr') as e"))).e).toBe(true);
+    expect(await rows(as(db, divineAdmin, 'select module from public.module_locks'))).toHaveLength(0);
+  });
+
+  it('lets only the owner manage logins until they hand out People & Logins — which still never grants roles', async () => {
+    const office = await createUser(db, { orgId: acme, username: 'meera', role: 'office' });
+    const worker = await createUser(db, { orgId: acme, username: 'sunil', role: 'site' });
+    expect((await one(as(db, owner, "select public.can_edit('people') as e"))).e).toBe(true);
+    expect((await one(as(db, office, "select public.can_edit('people') as e"))).e).toBe(false);
+    await as(db, owner, `update public.roles set permissions = permissions || '{"people":"edit"}' where id = 'office'`);
+    expect((await one(as(db, office, "select public.can_edit('people') as e"))).e).toBe(true);
+    // Role changes stay with the Admin, so the permission can't be used to promote anyone.
+    await as(db, office, "update public.profiles set role_id = 'admin' where id in ($1, $2)", [office, worker]);
+    expect(await rows(db.query('select role_id from public.profiles where id in ($1, $2) order by role_id', [office, worker])))
+      .toEqual([{ role_id: 'office' }, { role_id: 'site' }]);
+  });
+
+  it('numbers documents separately per company', async () => {
+    const a = (await one(as(db, owner, "select public.next_doc_no('DC') as n"))).n;
+    const d = (await one(as(db, divineSite, "select public.next_doc_no('DC') as n"))).n;
+    expect(a).toMatch(/^DC-0001-/);
+    expect(d).toMatch(/^DC-0001-/);
+  });
+
+  it('refuses a taken or malformed code, and a second company for the same login', async () => {
+    const other = await createUser(db, { selfSignup: true });
+    await expect(as(db, other, "select public.create_org('Copycat', 'acme')")).rejects.toThrow(/already taken/);
+    await expect(as(db, other, "select public.create_org('Copycat', 'Bad Code')")).rejects.toThrow(/Company code/);
+    await expect(as(db, other, "select public.create_org('', 'copycat')")).rejects.toThrow(/company name/);
+    await expect(as(db, owner, "select public.create_org('Again', 'acme-two')")).rejects.toThrow(/already belongs/);
+    await expect(as(db, divineAdmin, "select public.create_org('Again', 'divine-two')")).rejects.toThrow(/already belongs/);
+  });
+
+  it('puts a login made by the Edge Function in its company, with a username unique there', async () => {
+    const worker = await createUser(db, { orgId: acme, username: 'Ramesh', role: 'site' });
+    expect(await one(db.query('select org_id, username, role_id from public.profiles where id = $1', [worker])))
+      .toEqual({ org_id: acme, username: 'ramesh', role_id: 'site' });
+    await expect(createUser(db, { orgId: acme, username: 'ramesh' })).rejects.toThrow();
+    const sameNameElsewhere = await createUser(db, { orgId: ORG, username: 'ramesh' });
+    expect((await one(db.query('select org_id from public.profiles where id = $1', [sameNameElsewhere]))).org_id).toBe(ORG);
+  });
+
+  it('never lets a signed-in user move a login to another company or rename its username', async () => {
+    await as(db, owner, 'update public.profiles set org_id = $1 where id = $2', [ORG, owner]);
+    const worker = (await one(db.query("select id from public.profiles where org_id = $1 and username = 'ramesh'", [acme]))).id;
+    await as(db, owner, "update public.profiles set username = 'boss' where id = $1", [worker]);
+    expect(await rows(db.query('select org_id, username from public.profiles where id in ($1, $2) order by username nulls first', [owner, worker])))
+      .toEqual([{ org_id: acme, username: null }, { org_id: acme, username: 'ramesh' }]);
+    await expect(as(db, owner, "insert into public.profiles (id, org_id, name, role_id) values ($1, $2, 'Planted', 'admin')", [divineSite, ORG]))
+      .rejects.toThrow(/row-level security/);
+  });
+
+  it("keeps another company's Admin out of the original company's legacy tables and files", async () => {
+    const legacy = await createDb({ schema: SCHEMA_BEFORE_V1 });
+    await createUser(legacy, { name: 'Old owner' });
+    await applySchema(legacy);
+    const newOwner = await createUser(legacy, { selfSignup: true });
+    await as(legacy, newOwner, "select public.create_org('Beta Electric', 'beta')");
+    await expect(as(legacy, newOwner, 'select * from public.attendance_legacy')).resolves.toMatchObject({ rows: [] });
+
+    const file = (await one(db.query(
+      "insert into storage.objects (bucket_id, name, owner_id) values ('private', $1, $2) returning id",
+      [`${ORG}/attendance/crew.jpg`, divineSite]))).id;
+    const del = await as(db, owner, 'delete from storage.objects where id = $1', [file]);
+    expect(del.affectedRows).toBe(0);
+    const del2 = await as(db, divineAdmin, 'delete from storage.objects where id = $1', [file]);
+    expect(del2.affectedRows).toBe(1);
+  });
+
+  it('locks a suspended company out, while its people can still see why', async () => {
+    await db.query('update public.orgs set active = false where id = $1', [acme]);
+    expect((await one(as(db, owner, 'select public.current_org() as o'))).o).toBeNull();
+    expect(await rows(as(db, owner, 'select id from public.sites'))).toHaveLength(0);
+    expect((await one(as(db, owner, 'select public.is_admin() as a'))).a).toBe(false);
+    expect(await rows(as(db, owner, 'select active from public.orgs'))).toEqual([{ active: false }]);
+    expect(await rows(as(db, divineSite, 'select id from public.sites'))).toEqual([{ id: siteA }]);
+    await db.query('update public.orgs set active = true where id = $1', [acme]);
   });
 });

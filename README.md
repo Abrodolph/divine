@@ -50,7 +50,10 @@ SQL Editor → **New query** → paste the whole of `supabase/schema.sql` → **
 It creates every table, the permission rules, storage buckets and live updates.
 It's safe to run again later (that's how upgrades are applied).
 
-Then Authentication → Sign In / Providers → turn **off** "Allow new users to sign up".
+Then Authentication → Sign In / Providers: keep **"Allow new users to sign up"
+on** — that is how a new company registers itself. A sign-up on its own gets
+no access to anything until it creates its own company. Turn off "Confirm
+email" if you want owners in without clicking a mail link.
 
 ### 3. Point the app at the project
 
@@ -73,8 +76,14 @@ npm run dev
 
 ### 5. First login
 
-Authentication → Users → **Add user** with your uncle's email and a password, tick
-**Auto Confirm User**, sign in. **The first account becomes Admin.**
+On a fresh project the very first account becomes Admin of the original
+company (code `divine`). Every other company registers itself from the sign-in
+screen → **Register your company**: owner's email and password, then the
+company name and a **company code** (e.g. `acme`). That owner is the
+company's Admin. Each company sees only its own sites, people and records.
+
+To pause a trial company: Table Editor → `orgs` → set `active` to false. Its
+logins then see "suspended" until you set it back.
 
 ### 6. Deploy the login manager (so Admin can add people in the app)
 
@@ -83,8 +92,8 @@ npx supabase login
 npx supabase functions deploy admin-users --project-ref <your-project-ref>
 ```
 
-The project ref is the `xxxx` in your project URL. Without this, add logins in
-the Supabase dashboard and set their role in Admin Control.
+The project ref is the `xxxx` in your project URL. Company Admins can't add
+people without it — they never get Supabase access themselves.
 
 ### 7. First data
 
@@ -96,9 +105,15 @@ location") → **Team** → **Vendors**. Then add people in Admin Control.
 
 ## People and roles
 
-Admin Control → **People & logins** → **Add person**: name, email (make one up
-if they have none, e.g. `ravi.site@gridwatch.local`), role, and optionally the
-sites they work on — they'll see only those sites everywhere.
+Admin Control → **People & logins** → **Add person**: name, a **username** (a
+phone number works — no email needed), role, and optionally the sites they
+work on — they'll see only those sites everywhere. The app shows the password
+once. Staff sign in with **company code + username + password**; the phone
+remembers the code. Only the owner (Admin) can add people, unless they give
+someone **People & Logins** in Role permissions; that person gets a People &
+Logins screen to add logins, reset passwords and disable people, but can't
+touch Admin logins or change anyone's role. Company owners, and logins from
+before usernames, sign in with their email instead.
 
 | Role | Can do |
 |---|---|
@@ -178,7 +193,15 @@ Supabase pauses free projects after 7 days with no activity; daily use prevents 
 
 ## Backups
 
-No automatic backups on the free tier. Monthly (and **before every schema change**):
+No automatic backups on the free tier. Monthly (and **before every schema change**).
+Easiest, with the Supabase CLI logged in and linked (no Docker or password needed):
+
+```bash
+node scripts/backup-json.mjs backups/YYYY-MM-DD-json
+```
+
+Every table as JSON, including logins. `backups/` is gitignored — it holds
+Aadhaar numbers and wages; keep it off shared drives. Or a full SQL dump:
 
 ```bash
 pg_dump "postgresql://postgres:<password>@db.<project-ref>.supabase.co:5432/postgres" > gridwatch-YYYY-MM.sql

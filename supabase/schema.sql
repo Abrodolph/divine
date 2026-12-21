@@ -41,8 +41,9 @@
 
 -- ---------------------------------------------------------------------------
 -- 1. TENANCY
---    Every business row carries org_id. There is one org today; the column is
---    here so a second company can be added later without retrofitting RLS.
+--    Every business row carries org_id, and every policy checks it against
+--    current_org(). Many companies share this database; each sees only its own
+--    rows. The original company keeps the fixed default_org() id.
 -- ---------------------------------------------------------------------------
 create table if not exists public.orgs (
   id         uuid primary key default gen_random_uuid(),
@@ -59,6 +60,19 @@ create or replace function public.default_org()
 returns uuid language sql immutable as $$
   select '00000000-0000-0000-0000-000000000001'::uuid
 $$;
+
+-- Multi-company: each org has a short login code (staff sign in with
+-- company code + username + password; the code is baked into their login, so
+-- it never changes) and an active switch the platform owner can flip in the
+-- Table Editor to suspend a company. New companies register themselves
+-- through create_org() (section 3).
+alter table public.orgs add column if not exists code text;
+alter table public.orgs add column if not exists active boolean not null default true;
+alter table public.orgs add column if not exists created_by uuid references auth.users;
+update public.orgs set code = 'divine' where id = public.default_org() and code is null;
+alter table public.orgs drop constraint if exists orgs_code_format;
+alter table public.orgs add constraint orgs_code_format check (code ~ '^[a-z0-9][a-z0-9-]{2,29}$');
+create unique index if not exists orgs_code_key on public.orgs (code);
 
 -- One-off data migrations mark themselves done here.
 create table if not exists public.schema_migrations (
@@ -78,12 +92,37 @@ end $$;
 -- ---------------------------------------------------------------------------
 -- 2. ROLES, PROFILES, MODULE LOCKS
 -- ---------------------------------------------------------------------------
+-- Each company has its own set of roles (same ids — admin, site, … — but
+-- their own permissions), keyed by (org_id, id).
 create table if not exists public.roles (
-  id          text primary key,
+  org_id      uuid not null default public.default_org() references public.orgs(id) on delete cascade,
+  id          text not null,
   name        text not null,
   is_admin    boolean not null default false,
-  permissions jsonb  not null default '{}'::jsonb
+  permissions jsonb  not null default '{}'::jsonb,
+  primary key (org_id, id)
 );
+
+-- Upgrade path (idempotent): roles used to be global, keyed by id alone. Give
+-- every existing role to the original company and re-key the table per org.
+-- Lives here rather than in 12b because everything below depends on the new
+-- key. Nothing in a role (name, permissions) changes. The old profiles →
+-- roles(id) foreign key goes with the old key; profiles_role_fkey replaces it.
+alter table public.roles add column if not exists org_id uuid references public.orgs(id) on delete cascade;
+update public.roles set org_id = public.default_org() where org_id is null;
+alter table public.roles alter column org_id set not null;
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint c
+    join pg_attribute a on a.attrelid = c.conrelid and a.attnum = any (c.conkey)
+    where c.conrelid = 'public.roles'::regclass and c.contype = 'p' and a.attname = 'org_id'
+  ) then
+    alter table if exists public.profiles drop constraint if exists profiles_role_id_fkey;
+    alter table public.roles drop constraint if exists roles_pkey;
+    alter table public.roles add primary key (org_id, id);
+  end if;
+end $$;
 
 -- Module keys (must match src/config/modules.js), values 'none'|'view'|'edit':
 --   attendance, attendance_verify, goals, dpr, requirements, rework,
@@ -99,13 +138,56 @@ create table if not exists public.roles (
 -- 'goals' is the morning plan for a site; 'dpr' is the evening report that
 -- confirms whether each goal was met — whoever files one usually sets the other.
 
-insert into public.roles (id, name, is_admin, permissions) values
+-- The roles every company starts with, and each one's shipped permissions.
+-- Used to seed a new company (seed_org_roles) and, below, to fill in keys a
+-- release adds to existing roles.
+create or replace function public.role_defaults()
+returns table (id text, name text, is_admin boolean, permissions jsonb) language sql immutable as $$
+  values
   ('admin', 'Admin', true, '{}'::jsonb),
-  ('site', 'Site Team', false, '{}'::jsonb),
-  ('regional', 'Regional Manager', false, '{}'::jsonb),
-  ('office', 'Office / Store', false, '{}'::jsonb),
-  ('viewer', 'Viewer', false, '{}'::jsonb)
-on conflict (id) do nothing;
+  ('site', 'Site Team', false, '{
+     "attendance":"edit","attendance_verify":"none","goals":"edit","dpr":"edit","requirements":"edit","rework":"edit",
+     "material_received":"edit","challans":"edit","transport":"edit","mtc":"edit","drawings":"view",
+     "procurement":"none","procurement_approve":"none","items":"view","vendors":"none",
+     "sites":"view","team":"none","payroll":"none","hr_documents":"none","documents":"view",
+     "advances":"none","attendance_register":"none","reports":"none","people":"none"}'::jsonb),
+  ('regional', 'Regional Manager', false, '{
+     "attendance":"edit","attendance_verify":"edit","goals":"edit","dpr":"edit","requirements":"edit","rework":"edit",
+     "material_received":"edit","challans":"edit","transport":"edit","mtc":"edit","drawings":"edit",
+     "procurement":"view","procurement_approve":"none","items":"view","vendors":"view",
+     "sites":"view","team":"none","payroll":"none","hr_documents":"none","documents":"view",
+     "advances":"none","attendance_register":"view","reports":"none","people":"none"}'::jsonb),
+  ('office', 'Office / Store', false, '{
+     "attendance":"view","attendance_verify":"none","goals":"view","dpr":"view","requirements":"edit","rework":"view",
+     "material_received":"edit","challans":"edit","transport":"edit","mtc":"edit","drawings":"edit",
+     "procurement":"edit","procurement_approve":"none","items":"edit","vendors":"edit",
+     "sites":"edit","team":"edit","payroll":"edit","hr_documents":"edit","documents":"edit",
+     "advances":"edit","attendance_register":"none","reports":"view","people":"none"}'::jsonb),
+  ('viewer', 'Viewer', false, '{
+     "attendance":"view","attendance_verify":"none","goals":"view","dpr":"view","requirements":"view","rework":"view",
+     "material_received":"view","challans":"view","transport":"view","mtc":"view","drawings":"view",
+     "procurement":"view","procurement_approve":"none","items":"view","vendors":"view",
+     "sites":"view","team":"view","payroll":"view","hr_documents":"none","documents":"view",
+     "advances":"view","attendance_register":"view","reports":"view","people":"none"}'::jsonb)
+$$;
+
+-- Gives a company any shipped role it doesn't have yet. Never touches a role
+-- that exists, so an Admin's permission changes are kept.
+create or replace function public.seed_org_roles(p_org uuid)
+returns void language sql as $$
+  insert into public.roles (org_id, id, name, is_admin, permissions)
+  select p_org, d.id, d.name, d.is_admin, d.permissions from public.role_defaults() d
+  on conflict (org_id, id) do nothing;
+$$;
+revoke execute on function public.seed_org_roles(uuid) from public, anon, authenticated;
+
+-- Fresh install: the original company's roles start empty here, so the
+-- one-off migrations below are no-ops and the defaults merge fills them in —
+-- the same end state as before roles were per company. (Existing rows are
+-- left alone.)
+insert into public.roles (org_id, id, name, is_admin, permissions)
+select public.default_org(), d.id, d.name, d.is_admin, '{}'::jsonb from public.role_defaults() d
+on conflict (org_id, id) do nothing;
 
 -- Upgrade path (once): payroll moved out of the Team screen into its own. Each
 -- existing role starts with whatever it had on Team. Runs before the defaults
@@ -134,34 +216,9 @@ end $$;
 
 -- Defaults for each shipped role. Merged underneath what's already stored, so
 -- an Admin's customisations win and only missing (new) keys are filled in.
-update public.roles r set permissions = d.defaults || r.permissions
-from (values
-  ('site', '{
-     "attendance":"edit","attendance_verify":"none","goals":"edit","dpr":"edit","requirements":"edit","rework":"edit",
-     "material_received":"edit","challans":"edit","transport":"edit","mtc":"edit","drawings":"view",
-     "procurement":"none","procurement_approve":"none","items":"view","vendors":"none",
-     "sites":"view","team":"none","payroll":"none","hr_documents":"none","documents":"view",
-     "advances":"none","attendance_register":"none","reports":"none"}'::jsonb),
-  ('regional', '{
-     "attendance":"edit","attendance_verify":"edit","goals":"edit","dpr":"edit","requirements":"edit","rework":"edit",
-     "material_received":"edit","challans":"edit","transport":"edit","mtc":"edit","drawings":"edit",
-     "procurement":"view","procurement_approve":"none","items":"view","vendors":"view",
-     "sites":"view","team":"none","payroll":"none","hr_documents":"none","documents":"view",
-     "advances":"none","attendance_register":"view","reports":"none"}'::jsonb),
-  ('office', '{
-     "attendance":"view","attendance_verify":"none","goals":"view","dpr":"view","requirements":"edit","rework":"view",
-     "material_received":"edit","challans":"edit","transport":"edit","mtc":"edit","drawings":"edit",
-     "procurement":"edit","procurement_approve":"none","items":"edit","vendors":"edit",
-     "sites":"edit","team":"edit","payroll":"edit","hr_documents":"edit","documents":"edit",
-     "advances":"edit","attendance_register":"none","reports":"view"}'::jsonb),
-  ('viewer', '{
-     "attendance":"view","attendance_verify":"none","goals":"view","dpr":"view","requirements":"view","rework":"view",
-     "material_received":"view","challans":"view","transport":"view","mtc":"view","drawings":"view",
-     "procurement":"view","procurement_approve":"none","items":"view","vendors":"view",
-     "sites":"view","team":"view","payroll":"view","hr_documents":"none","documents":"view",
-     "advances":"view","attendance_register":"view","reports":"view"}'::jsonb)
-) as d(id, defaults)
-where r.id = d.id;
+update public.roles r set permissions = d.permissions || r.permissions
+from public.role_defaults() d
+where r.id = d.id and not d.is_admin;
 
 -- Upgrade path: removed modules.
 update public.roles set permissions = permissions - 'indents' where permissions ? 'indents';
@@ -172,27 +229,48 @@ create table if not exists public.profiles (
   org_id     uuid not null default public.default_org() references public.orgs(id),
   name       text not null default 'New User',
   phone      text,
-  role_id    text not null default 'viewer' references public.roles(id),
+  role_id    text not null default 'viewer',
   active     boolean not null default true,
   created_at timestamptz not null default now()
 );
 alter table public.profiles add column if not exists org_id uuid not null
   default public.default_org() references public.orgs(id);
+-- Logins made in Admin Control sign in with company code + username (the
+-- auth email is username@<code>.gridwatch.local, never mailed). Null for
+-- email logins (company owners, and everyone created before usernames).
+alter table public.profiles add column if not exists username text;
+create unique index if not exists profiles_org_username on public.profiles (org_id, lower(username))
+  where username is not null;
 
--- Every new auth user gets a profile. The FIRST user ever becomes Admin;
--- everyone after is a Viewer until promoted. (Never take the role from user
--- metadata — anyone can set that at signup. The admin-users Edge Function
--- sets the role on the profile afterwards, with the service key.)
+-- A profile's role is one of its own company's roles.
+alter table public.profiles drop constraint if exists profiles_role_id_fkey;
+alter table public.profiles drop constraint if exists profiles_role_fkey;
+alter table public.profiles add constraint profiles_role_fkey
+  foreign key (org_id, role_id) references public.roles (org_id, id) on update cascade;
+
+-- Which company a new auth user joins. Never from user metadata — anyone can
+-- set that at signup. Only the service key can set app metadata, so the
+-- admin-users Edge Function puts { org_id, username } there; the function
+-- then sets the real role. A self-signup has no org and gets NO profile: the
+-- app sends them to "create your company" (create_org). The one exception is
+-- the very first login on a brand-new project, which becomes the original
+-- company's Admin, as before.
 create or replace function public.handle_new_user()
 returns trigger language plpgsql security definer set search_path = public as $$
 declare
   is_first boolean;
+  v_org uuid := nullif(new.raw_app_meta_data ->> 'org_id', '')::uuid;
 begin
   select count(*) = 0 into is_first from public.profiles;
-  insert into public.profiles (id, name, role_id)
+  if v_org is null and not is_first then
+    return new;
+  end if;
+  insert into public.profiles (id, org_id, name, username, role_id)
   values (
     new.id,
+    coalesce(v_org, public.default_org()),
     coalesce(new.raw_user_meta_data ->> 'name', split_part(new.email, '@', 1)),
+    nullif(lower(new.raw_app_meta_data ->> 'username'), ''),
     case when is_first then 'admin' else 'viewer' end
   )
   on conflict (id) do nothing;
@@ -204,27 +282,62 @@ create trigger on_auth_user_created
   after insert on auth.users
   for each row execute function public.handle_new_user();
 
+-- Freeze switches, per company.
 create table if not exists public.module_locks (
-  module text primary key,
-  locked boolean not null default false
+  org_id uuid not null default public.default_org() references public.orgs(id) on delete cascade,
+  module text not null,
+  locked boolean not null default false,
+  primary key (org_id, module)
 );
+-- Upgrade path (idempotent): locks used to be global. They belong to the
+-- original company; re-key per org. The locked flags themselves are kept.
+alter table public.module_locks add column if not exists org_id uuid references public.orgs(id) on delete cascade;
+update public.module_locks set org_id = public.default_org() where org_id is null;
+alter table public.module_locks alter column org_id set not null;
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint c
+    join pg_attribute a on a.attrelid = c.conrelid and a.attnum = any (c.conkey)
+    where c.conrelid = 'public.module_locks'::regclass and c.contype = 'p' and a.attname = 'org_id'
+  ) then
+    alter table public.module_locks drop constraint if exists module_locks_pkey;
+    alter table public.module_locks add primary key (org_id, module);
+  end if;
+end $$;
 delete from public.module_locks where module in ('indents', 'site_photos');
 
 -- ---------------------------------------------------------------------------
 -- 3. PERMISSION HELPERS  (used by every RLS policy)
 -- ---------------------------------------------------------------------------
+-- The company whose data the signed-in user may touch. Null — so every policy
+-- fails closed — for a disabled login, a suspended company, or a login with
+-- no company yet.
 create or replace function public.current_org()
 returns uuid language sql stable security definer set search_path = public as $$
-  select p.org_id from public.profiles p where p.id = auth.uid() and p.active
+  select p.org_id from public.profiles p join public.orgs o on o.id = p.org_id
+  where p.id = auth.uid() and p.active and o.active
 $$;
+
+-- The user's company even when disabled or suspended — only so the app can
+-- say "suspended" instead of showing an empty screen.
+create or replace function public.my_org()
+returns uuid language sql stable security definer set search_path = public as $$
+  select org_id from public.profiles where id = auth.uid()
+$$;
+
+-- Roles and freeze switches belong to the caller's company.
+alter table public.roles alter column org_id set default public.current_org();
+alter table public.module_locks alter column org_id set default public.current_org();
 
 create or replace function public.is_admin()
 returns boolean language sql stable security definer set search_path = public as $$
   select coalesce((
     select r.is_admin
     from public.profiles p
-    join public.roles r on r.id = p.role_id
-    where p.id = auth.uid() and p.active
+    join public.orgs o on o.id = p.org_id
+    join public.roles r on r.org_id = p.org_id and r.id = p.role_id
+    where p.id = auth.uid() and p.active and o.active
   ), false);
 $$;
 
@@ -233,8 +346,9 @@ returns boolean language sql stable security definer set search_path = public as
   select coalesce((
     select r.is_admin or coalesce(r.permissions ->> module_key, 'none') in ('view', 'edit')
     from public.profiles p
-    join public.roles r on r.id = p.role_id
-    where p.id = auth.uid() and p.active
+    join public.orgs o on o.id = p.org_id
+    join public.roles r on r.org_id = p.org_id and r.id = p.role_id
+    where p.id = auth.uid() and p.active and o.active
   ), false);
 $$;
 
@@ -244,11 +358,12 @@ returns boolean language sql stable security definer set search_path = public as
     select r.is_admin or (
       r.permissions ->> module_key = 'edit'
       and not coalesce(
-        (select l.locked from public.module_locks l where l.module = module_key), false)
+        (select l.locked from public.module_locks l where l.org_id = p.org_id and l.module = module_key), false)
     )
     from public.profiles p
-    join public.roles r on r.id = p.role_id
-    where p.id = auth.uid() and p.active
+    join public.orgs o on o.id = p.org_id
+    join public.roles r on r.org_id = p.org_id and r.id = p.role_id
+    where p.id = auth.uid() and p.active and o.active
   ), false);
 $$;
 
@@ -2035,7 +2150,7 @@ end $$;
 -- run as the owner and pass.
 create or replace function public.added_by_admin(p_user uuid)
 returns boolean language sql stable security definer set search_path = public as $$
-  select coalesce((select r.is_admin from public.profiles p join public.roles r on r.id = p.role_id where p.id = p_user), false)
+  select coalesce((select r.is_admin from public.profiles p join public.roles r on r.org_id = p.org_id and r.id = p.role_id where p.id = p_user), false)
 $$;
 
 create or replace function public.guard_admin_rows()
@@ -2226,13 +2341,11 @@ begin
 end $$;
 
 -- Item catalogue (from public/SITE REQUIREMENT TAB.xlsx). Added once per
--- company; after that the Items screen is the source of truth.
-do $$
-begin
-  if not exists (select 1 from public.schema_migrations where key = 'seed_items_catalogue') then
-    insert into public.items (org_id, name, category, unit, sizes, size_hint)
-    select public.default_org(), v.name, v.category, v.unit, v.sizes, v.size_hint
-    from (values
+-- company — the original company here, a new one by create_org(); after that
+-- the Items screen is the source of truth.
+create or replace function public.items_catalogue()
+returns table (name text, category text, unit text, sizes text[], size_hint text) language sql immutable as $$
+  select * from (values
       ('M.S PIPE', 'Pipes, valves & steel', 'MTR', array['25MM','32MM','40MM','50MM','65MM','80MM','100MM','150MM','200MM','250MM','300MM'], null),
       ('G.I PIPE', 'Pipes, valves & steel', 'MTR', array['25MM','32MM','40MM','50MM','65MM','80MM','100MM','150MM','200MM','250MM','300MM'], null),
       ('BUTTERFLY VALVE', 'Pipes, valves & steel', 'NOS', array['25MM','32MM','40MM','50MM','65MM','80MM','100MM','150MM','200MM'], null),
@@ -2281,7 +2394,15 @@ begin
       ('CLEANING SOLVENT', 'Consumables', 'NOS', array['1 LTR','5 LTR'], null),
       ('ANTI-RUST PAINT', 'Consumables', 'NOS', array['1 LTR','4 LTR','10 LTR'], null),
       ('RED OXIDE PRIMER', 'Consumables', 'NOS', array['1 LTR','4 LTR','10 LTR'], null)
-    ) as v(name, category, unit, sizes, size_hint)
+  ) as v(name, category, unit, sizes, size_hint)
+$$;
+
+do $$
+begin
+  if not exists (select 1 from public.schema_migrations where key = 'seed_items_catalogue') then
+    insert into public.items (org_id, name, category, unit, sizes, size_hint)
+    select public.default_org(), v.name, v.category, v.unit, v.sizes, v.size_hint
+    from public.items_catalogue() v
     on conflict (org_id, name) do nothing;
     insert into public.schema_migrations (key) values ('seed_items_catalogue');
   end if;
@@ -2405,6 +2526,65 @@ create index if not exists idx_documents_expiry on public.documents (expires_on)
 create index if not exists idx_audit_row on public.audit_log (table_name, row_id, changed_at desc);
 
 -- ---------------------------------------------------------------------------
+-- 12c. COMPANY SIGNUP
+--      A new company registers itself: the owner signs up with email +
+--      password (no profile yet — see handle_new_user), then calls this once.
+--      It creates the company with its login code, the shipped roles, the
+--      letterhead and payroll rules rows, the starter material catalogue, and
+--      makes the caller its Admin. Everything else starts empty.
+-- ---------------------------------------------------------------------------
+create or replace function public.create_org(p_name text, p_code text, p_owner_name text default null)
+returns uuid language plpgsql security definer set search_path = public as $$
+declare
+  v_uid  uuid := auth.uid();
+  v_name text := trim(coalesce(p_name, ''));
+  v_code text := lower(trim(coalesce(p_code, '')));
+  v_org  uuid;
+begin
+  if v_uid is null then
+    raise exception 'Sign in first.' using errcode = 'P0001';
+  end if;
+  if exists (select 1 from public.profiles where id = v_uid) then
+    raise exception 'This login already belongs to a company.' using errcode = 'P0001';
+  end if;
+  if v_name = '' then
+    raise exception 'Enter your company name.' using errcode = 'P0001';
+  end if;
+  if v_code !~ '^[a-z0-9][a-z0-9-]{2,29}$' then
+    raise exception 'Company code must be 3–30 characters: lowercase letters, numbers or dashes.' using errcode = 'P0001';
+  end if;
+
+  begin
+    insert into public.orgs (name, code, created_by) values (v_name, v_code, v_uid) returning id into v_org;
+  exception when unique_violation then
+    raise exception 'The company code "%" is already taken — pick another.', v_code using errcode = 'P0001';
+  end;
+
+  perform public.seed_org_roles(v_org);
+
+  insert into public.profiles (id, org_id, name, role_id)
+  select v_uid, v_org,
+         coalesce(nullif(trim(p_owner_name), ''), u.raw_user_meta_data ->> 'name', split_part(u.email, '@', 1)),
+         'admin'
+  from auth.users u where u.id = v_uid;
+
+  insert into public.org_settings (org_id, name) values (v_org, v_name) on conflict (org_id) do nothing;
+  insert into public.payroll_rules (org_id) values (v_org) on conflict (org_id) do nothing;
+  insert into public.item_categories (org_id, name, sort)
+  select v_org, v.name, v.sort from (values
+    ('Pipes, valves & steel', 10), ('Consumables', 20), ('Fire alarm', 30),
+    ('Electrical', 40), ('Tools', 50), ('Machines', 60)) as v(name, sort)
+  on conflict (org_id, name) do nothing;
+  insert into public.items (org_id, name, category, unit, sizes, size_hint)
+  select v_org, c.name, c.category, c.unit, c.sizes, c.size_hint from public.items_catalogue() c
+  on conflict (org_id, name) do nothing;
+
+  return v_org;
+end $$;
+revoke execute on function public.create_org(text, text, text) from public, anon;
+grant execute on function public.create_org(text, text, text) to authenticated;
+
+-- ---------------------------------------------------------------------------
 -- 13. ROW LEVEL SECURITY
 --     Read: same company, and the row's site is in the user's scope.
 --     Write: that, plus edit permission on the module (and no Admin freeze).
@@ -2462,7 +2642,7 @@ end $$;
 -- Orgs / settings / rules: read your own company; Admin writes.
 alter table public.orgs enable row level security;
 drop policy if exists orgs_read on public.orgs;
-create policy orgs_read on public.orgs for select to authenticated using (id = public.current_org());
+create policy orgs_read on public.orgs for select to authenticated using (id = public.my_org());
 
 alter table public.org_settings enable row level security;
 drop policy if exists org_settings_read on public.org_settings;
@@ -2738,7 +2918,7 @@ begin
     for pol in select policyname from pg_policies where schemaname = 'public' and tablename = t loop
       execute format('drop policy if exists %I on public.%I', pol, t);
     end loop;
-    execute format('create policy legacy_read on public.%I for select to authenticated using (public.is_admin())', t);
+    execute format('create policy legacy_read on public.%I for select to authenticated using (public.is_admin() and public.current_org() = public.default_org())', t);
   end loop;
 end $$;
 
@@ -2754,7 +2934,7 @@ create policy profiles_self_update on public.profiles
   with check (id = auth.uid() or (public.is_admin() and org_id = public.current_org()));
 drop policy if exists profiles_admin_insert on public.profiles;
 create policy profiles_admin_insert on public.profiles
-  for insert to authenticated with check (public.is_admin());
+  for insert to authenticated with check (public.is_admin() and org_id = public.current_org());
 drop policy if exists profiles_admin_delete on public.profiles;
 create policy profiles_admin_delete on public.profiles
   for delete to authenticated using (public.is_admin() and id <> auth.uid() and org_id = public.current_org());
@@ -2763,10 +2943,15 @@ create policy profiles_admin_delete on public.profiles
 create or replace function public.profiles_guard()
 returns trigger language plpgsql security definer set search_path = public as $$
 begin
-  if auth.uid() is not null and not public.is_admin() then
-    new.role_id := old.role_id;
-    new.active := old.active;
+  if auth.uid() is not null then
+    -- Even an Admin can't move a login to another company, or change a
+    -- username (it is part of the login itself).
     new.org_id := old.org_id;
+    new.username := old.username;
+    if not public.is_admin() then
+      new.role_id := old.role_id;
+      new.active := old.active;
+    end if;
   end if;
   return new;
 end $$;
@@ -2776,17 +2961,19 @@ create trigger profiles_guard before update on public.profiles
 
 alter table public.roles enable row level security;
 drop policy if exists roles_read on public.roles;
-create policy roles_read on public.roles for select to authenticated using (true);
+create policy roles_read on public.roles for select to authenticated using (org_id = public.current_org());
 drop policy if exists roles_admin_write on public.roles;
 create policy roles_admin_write on public.roles for all to authenticated
-  using (public.is_admin()) with check (public.is_admin());
+  using (org_id = public.current_org() and public.is_admin())
+  with check (org_id = public.current_org() and public.is_admin());
 
 alter table public.module_locks enable row level security;
 drop policy if exists locks_read on public.module_locks;
-create policy locks_read on public.module_locks for select to authenticated using (true);
+create policy locks_read on public.module_locks for select to authenticated using (org_id = public.current_org());
 drop policy if exists locks_admin_write on public.module_locks;
 create policy locks_admin_write on public.module_locks for all to authenticated
-  using (public.is_admin()) with check (public.is_admin());
+  using (org_id = public.current_org() and public.is_admin())
+  with check (org_id = public.current_org() and public.is_admin());
 
 alter table public.doc_counters enable row level security;
 drop policy if exists counters_read on public.doc_counters;
@@ -2811,7 +2998,8 @@ create policy uploads_write on storage.objects
   for insert to authenticated with check (bucket_id = 'uploads');
 drop policy if exists uploads_delete on storage.objects;
 create policy uploads_delete on storage.objects
-  for delete to authenticated using (bucket_id = 'uploads' and (owner_id = auth.uid()::text or public.is_admin()));
+  for delete to authenticated using (bucket_id = 'uploads' and (owner_id = auth.uid()::text or (public.is_admin()
+    and exists (select 1 from public.profiles op where op.id::text = owner_id and op.org_id = public.current_org()))));
 
 drop policy if exists private_read on storage.objects;
 create policy private_read on storage.objects
@@ -2828,7 +3016,8 @@ create policy private_write on storage.objects
 drop policy if exists private_delete on storage.objects;
 create policy private_delete on storage.objects
   for delete to authenticated using (
-    bucket_id = 'private' and (owner_id = auth.uid()::text or public.is_admin()));
+    bucket_id = 'private' and (owner_id = auth.uid()::text or (public.is_admin()
+      and (storage.foldername(name))[1] = public.current_org()::text)));
 
 -- ---------------------------------------------------------------------------
 -- 15. REALTIME
@@ -2841,7 +3030,7 @@ begin
     'sites', 'site_settings', 'employees', 'employee_rates', 'musters', 'attendance_entries',
     'dpr', 'challans', 'transport', 'mtc', 'drawings', 'rework', 'advances',
     'payroll_runs', 'payroll_payments', 'working_days', 'salary_adjustments',
-    'profiles', 'roles', 'module_locks', 'profile_sites', 'org_settings', 'payroll_rules',
+    'profiles', 'roles', 'module_locks', 'profile_sites', 'org_settings', 'payroll_rules', 'orgs',
     'items', 'item_categories', 'vendors', 'purchase_requests', 'purchase_request_items', 'quotes',
     'purchase_orders', 'goods_receipts', 'documents', 'site_areas', 'dpr_tasks', 'dpr_task_manpower',
     'goals', 'goal_tasks', 'goal_task_manpower'
@@ -2854,6 +3043,7 @@ begin
 end $$;
 
 -- =============================================================================
--- DONE.  Fresh project: create your first login (Authentication -> Users ->
--- Add user). That first account automatically becomes Admin.
+-- DONE.  Fresh project: the first login ever created becomes the original
+-- company's Admin. After that, new companies register from the app's login
+-- screen (create_org), and their staff are added in Admin Control.
 -- =============================================================================

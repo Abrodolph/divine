@@ -4,6 +4,7 @@ import { AuthProvider, useAuth } from './context/AuthContext';
 import { AppDataProvider } from './context/AppDataContext';
 import Layout from './components/Layout';
 import Login from './pages/Login';
+import CreateCompany, { Blocked } from './pages/Onboarding';
 import RecordManager from './components/RecordManager';
 import { Loading, Card, EmptyState } from './components/ui';
 import { moduleByKey } from './config/modules';
@@ -27,6 +28,7 @@ const Goals = lazy(() => import('./modules/Goals'));
 const DPR = lazy(() => import('./modules/DPR'));
 const Reports = lazy(() => import('./modules/Reports'));
 const Admin = lazy(() => import('./modules/Admin'));
+const People = lazy(() => import('./modules/People'));
 
 export default function App() {
   return (
@@ -37,20 +39,14 @@ export default function App() {
 }
 
 function Shell() {
-  const { session, profile, loading } = useAuth();
+  const { session, profile, org, loading } = useAuth();
 
   if (loading) return <Loading label="Starting up…" />;
   if (!session) return <Login />;
-  if (!profile || profile.active === false) {
-    return (
-      <Card className="m-6 p-6">
-        <EmptyState
-          label={profile ? 'Your account has been disabled.' : 'Your account has no profile yet.'}
-          hint="Ask the Admin to check your login in Admin Control, then sign in again."
-        />
-      </Card>
-    );
-  }
+  // Signed in but in no company yet: a newly registered owner (step 2).
+  if (!profile) return <CreateCompany />;
+  if (profile.active === false) return <Blocked reason="disabled" />;
+  if (org && org.active === false) return <Blocked reason="suspended" />;
 
   return (
     <AppDataProvider>
@@ -74,6 +70,7 @@ function Shell() {
           <Route path="goals" element={<Guard k="goals"><Goals /></Guard>} />
           <Route path="dpr" element={<Guard k="dpr"><DPR /></Guard>} />
           <Route path="reports" element={<Guard k="reports"><Reports /></Guard>} />
+          <Route path="people" element={<Guard k="people"><People /></Guard>} />
 
           {/* Old links from merged / renamed modules. Advances are now logged
               from the Payroll screen's "Log advance" button only. */}

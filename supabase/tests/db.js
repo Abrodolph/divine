@@ -11,19 +11,24 @@ import { PGlite } from '@electric-sql/pglite';
 const here = (p) => fileURLToPath(new URL(p, import.meta.url));
 export const SCHEMA = readFileSync(here('../schema.sql'), 'utf8');
 export const SCHEMA_BEFORE_V1 = readFileSync(here('./fixtures/schema.before-v1.sql'), 'utf8');
+// The schema that was live before companies could sign themselves up (frozen copy).
+export const SCHEMA_V1_SINGLE_COMPANY = readFileSync(here('./fixtures/schema.v1-single-company.sql'), 'utf8');
 
 const SUPABASE_STUBS = `
 create role anon nologin;
 create role authenticated nologin;
 create role service_role nologin bypassrls;
 create schema auth;
-create table auth.users (id uuid primary key, email text, raw_user_meta_data jsonb not null default '{}');
+create table auth.users (
+  id uuid primary key, email text,
+  raw_user_meta_data jsonb not null default '{}', raw_app_meta_data jsonb not null default '{}');
 create function auth.uid() returns uuid language sql stable as
   $$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
 create schema storage;
 create table storage.buckets (id text primary key, name text, public boolean);
 create table storage.objects (
   id uuid primary key default gen_random_uuid(), bucket_id text, name text, owner uuid, owner_id text);
+alter table storage.objects enable row level security;  -- as on Supabase
 create function storage.foldername(name text) returns text[] language sql immutable as
   $$ select (string_to_array(name, '/'))[1:array_length(string_to_array(name, '/'), 1) - 1] $$;
 create publication supabase_realtime;
@@ -50,15 +55,26 @@ export async function applySchema(db, schema = SCHEMA) {
 }
 
 let n = 0;
-/** Creates a login (profile via the signup trigger) and gives it a role. */
-export async function createUser(db, { role, name, orgId } = {}) {
+export const DEFAULT_ORG = '00000000-0000-0000-0000-000000000001';
+
+/**
+ * Creates a login the way the admin-users Edge Function does — company in the
+ * service-only app metadata, so the signup trigger makes its profile there —
+ * and gives it a role. `selfSignup` creates a login with no company, like
+ * someone registering from the login screen (no profile until create_org).
+ */
+export async function createUser(db, { role, name, orgId, username, selfSignup = false } = {}) {
   n += 1;
   const id = `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
-  await db.query('insert into auth.users (id, email, raw_user_meta_data) values ($1, $2, $3)', [
+  const org = orgId ?? DEFAULT_ORG;
+  // A company made directly in a test needs its shipped roles first.
+  const hasRoles = await db.query('select 1 from information_schema.columns where table_name = $1 and column_name = $2', ['roles', 'org_id']);
+  if (orgId && hasRoles.rows.length) await db.query('select public.seed_org_roles($1)', [orgId]);
+  await db.query('insert into auth.users (id, email, raw_user_meta_data, raw_app_meta_data) values ($1, $2, $3, $4)', [
     id, `u${n}@test.local`, { name: name ?? `User ${n}` },
+    selfSignup ? {} : { org_id: org, ...(username ? { username } : {}) },
   ]);
   if (role) await db.query('update public.profiles set role_id = $1 where id = $2', [role, id]);
-  if (orgId) await db.query('update public.profiles set org_id = $1 where id = $2', [orgId, id]);
   return id;
 }
 

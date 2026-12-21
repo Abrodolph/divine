@@ -79,6 +79,7 @@ export function AppDataProvider({ children }) {
     const empName = (id) => employees.find((e) => e.id === id)?.name || '—';
     const siteSettings = (id) => withDefaults(settingsRows.find((r) => r.site_id === id));
     const company = { ...COMPANY, ...Object.fromEntries(Object.entries(org ?? {}).filter(([, v]) => v)) };
+    if (!company.challan_footer && company.name) company.challan_footer = `For ${company.name}`;
     return {
       sites,
       employees,

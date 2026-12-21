@@ -156,6 +156,7 @@ vi.mock('../context/AuthContext', () => {
   const role = { id: 'admin', name: 'Admin', is_admin: true, permissions: {} };
   const auth = {
     session: { user: { id: 'u1' } }, user: { id: 'u1' }, profile: { id: 'u1', name: 'Owner', org_id: 'o1', role_id: 'admin' },
+    org: { id: 'o1', name: 'Acme Fire', code: 'acme', active: true },
     role, roles: [role, { id: 'site', name: 'Site Team', is_admin: false, permissions: { attendance: 'edit' } }], locks: {},
     loading: false, isAdmin: true, canView: () => true, canEdit: () => true, canChangeRow: () => true, refresh: () => {}, signOut: () => {},
   };
@@ -185,6 +186,7 @@ const SCREENS = {
   DPR: [() => import('./DPR'), /Daily Progress/],
   Reports: [() => import('./Reports'), /Reports/],
   Admin: [() => import('./Admin'), /Admin Control/],
+  People: [() => import('./People'), /People & Logins/],
 };
 
 let container;
@@ -409,5 +411,32 @@ describe('interactive paths render', () => {
     await act(async () => { ravi.click(); });
     expect(el.textContent).toMatch(/Approve 0, mark 1 absent/);
     expect(errors.filter((e) => !/not wrapped in act/.test(e))).toEqual([]);
+  });
+});
+
+describe('sign-in and company setup screens render', () => {
+  it('Login (sign in, then register)', async () => {
+    const Login = (await import('../pages/Login')).default;
+    const el = await render(<Login />);
+    expect(el.textContent).toMatch(/Company code/);
+    expect(el.textContent).toMatch(/Register your company/);
+    const register = [...el.querySelectorAll('button')].find((b) => /Register your company/.test(b.textContent));
+    await act(async () => { register.click(); });
+    expect(el.textContent).toMatch(/step 1 of 2/);
+  });
+
+  it('Create company, and the disabled / suspended screens', async () => {
+    const { default: CreateCompany, Blocked } = await import('../pages/Onboarding');
+    let el = await render(<CreateCompany />);
+    expect(el.textContent).toMatch(/step 2 of 2/);
+    act(() => root.unmount());
+    el = await render(<Blocked reason="suspended" />);
+    expect(el.textContent).toMatch(/suspended/);
+  });
+
+  it('Admin shows the company code staff sign in with', async () => {
+    const Admin = (await import('./Admin')).default;
+    const el = await render(<Admin />);
+    expect(el.textContent).toMatch(/company code acme/i);
   });
 });
